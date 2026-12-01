@@ -1,26 +1,26 @@
-name: wiki-pulse
+# All values come from .env in this folder.
 
 x-go-service: &go-service
   restart: unless-stopped
   environment: &go-env
-    KAFKA_BROKERS: kafka:9092
-    KAFKA_TOPIC: wiki.recentchange
-    KAFKA_DLQ_TOPIC: wiki.recentchange.dlq
-    DATABASE_URL: postgres://${POSTGRES_USER:-wiki}:${POSTGRES_PASSWORD:-wiki}@postgres:5432/wiki_pulse?sslmode=disable
-    LOG_LEVEL: ${LOG_LEVEL:-info}
+    KAFKA_BROKERS: ${KAFKA_BROKERS}
+    KAFKA_TOPIC: ${KAFKA_TOPIC}
+    KAFKA_DLQ_TOPIC: ${KAFKA_DLQ_TOPIC}
+    DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DB}?sslmode=disable
+    LOG_LEVEL: ${LOG_LEVEL}
 
 services:
   # ---------------------------------------------------------------- Kafka (KRaft, single broker)
   kafka:
-    image: apache/kafka:3.8.1
+    image: ${KAFKA_IMAGE}
     hostname: kafka
     ports:
-      - "9094:9094"   # host access: localhost:9094
+      - "${KAFKA_HOST_PORT}:9094"
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
       KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,EXTERNAL://:9094
-      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:9094
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:${KAFKA_HOST_PORT}
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT
       KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
@@ -29,8 +29,8 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
-      KAFKA_LOG_RETENTION_HOURS: 48          # keep the laptop disk in check
-      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+      KAFKA_LOG_RETENTION_HOURS: ${KAFKA_LOG_RETENTION_HOURS}
+      KAFKA_HEAP_OPTS: ${KAFKA_HEAP_OPTS}
     volumes:
       - kafka-data:/var/lib/kafka/data
     healthcheck:
@@ -41,31 +41,39 @@ services:
       start_period: 20s
 
   kafka-init:
-    image: apache/kafka:3.8.1
+    image: ${KAFKA_IMAGE}
     depends_on:
       kafka:
         condition: service_healthy
+    environment:
+      KAFKA_BROKERS: ${KAFKA_BROKERS}
+      KAFKA_TOPIC: ${KAFKA_TOPIC}
+      KAFKA_DLQ_TOPIC: ${KAFKA_DLQ_TOPIC}
+      KAFKA_TOPIC_PARTITIONS: ${KAFKA_TOPIC_PARTITIONS}
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
-        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic wiki.recentchange --partitions 3 --replication-factor 1
-        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic wiki.recentchange.dlq --partitions 1 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server "$$KAFKA_BROKERS" --create --if-not-exists --topic "$$KAFKA_TOPIC" --partitions "$$KAFKA_TOPIC_PARTITIONS" --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server "$$KAFKA_BROKERS" --create --if-not-exists --topic "$$KAFKA_DLQ_TOPIC" --partitions 1 --replication-factor 1
     restart: "no"
 
   # ---------------------------------------------------------------- Postgres
   postgres:
-    image: postgres:16-alpine
+    image: ${POSTGRES_IMAGE}
     ports:
-      - "5432:5432"
+      - "${POSTGRES_HOST_PORT}:5432"
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-wiki}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-wiki}
-      POSTGRES_DB: wiki_pulse
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      AIRFLOW_DB: ${AIRFLOW_DB}
+      METABASE_DB: ${METABASE_DB}
     volumes:
       - pg-data:/var/lib/postgresql/data
-      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./infra/postgres/01-create-databases.sh:/docker-entrypoint-initdb.d/01-create-databases.sh:ro
+      - ./infra/postgres/02-raw-schema.sql:/docker-entrypoint-initdb.d/02-raw-schema.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d wiki_pulse"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -77,15 +85,17 @@ services:
       context: .
       args:
         SERVICE: ingestor
+        GO_VERSION: ${GO_VERSION}
+        PORT: ${INGESTOR_PORT}
     image: wiki-pulse/ingestor
     ports:
-      - "8081:8081"   # /healthz and /metrics
+      - "${INGESTOR_HOST_PORT}:${INGESTOR_PORT}"
     environment:
       <<: *go-env
-      HTTP_ADDR: ":8081"
-      STREAM_URL: https://stream.wikimedia.org/v2/stream/recentchange
-      USER_AGENT: ${USER_AGENT:-wiki-pulse/0.1 (portfolio project)}
-      WIKI_FILTER: ${WIKI_FILTER:-enwiki,dewiki,frwiki}
+      HTTP_ADDR: ":${INGESTOR_PORT}"
+      STREAM_URL: ${STREAM_URL}
+      USER_AGENT: ${USER_AGENT}
+      WIKI_FILTER: ${WIKI_FILTER}
     depends_on:
       kafka-init:
         condition: service_completed_successfully
@@ -96,12 +106,17 @@ services:
       context: .
       args:
         SERVICE: consumer
+        GO_VERSION: ${GO_VERSION}
+        PORT: ${CONSUMER_PORT}
     image: wiki-pulse/consumer
+    ports:
+      - "${CONSUMER_HOST_PORT}:${CONSUMER_PORT}"
     environment:
       <<: *go-env
-      KAFKA_GROUP_ID: wiki-pulse-consumer
-      BATCH_SIZE: 500
-      BATCH_INTERVAL: 2s
+      HTTP_ADDR: ":${CONSUMER_PORT}"
+      KAFKA_GROUP_ID: ${KAFKA_GROUP_ID}
+      BATCH_SIZE: ${BATCH_SIZE}
+      BATCH_INTERVAL: ${BATCH_INTERVAL}
     depends_on:
       kafka-init:
         condition: service_completed_successfully
@@ -114,36 +129,39 @@ services:
       context: .
       args:
         SERVICE: api
+        GO_VERSION: ${GO_VERSION}
+        PORT: ${API_PORT}
     image: wiki-pulse/api
     ports:
-      - "8080:8080"
+      - "${API_HOST_PORT}:${API_PORT}"
     environment:
       <<: *go-env
-      HTTP_ADDR: ":8080"
+      HTTP_ADDR: ":${API_PORT}"
     depends_on:
       postgres:
         condition: service_healthy
 
   # ---------------------------------------------------------------- Airflow (+ dbt)
   airflow:
-    image: apache/airflow:2.10.5-python3.11
+    image: ${AIRFLOW_IMAGE}
     command: standalone
     ports:
-      - "8082:8080"
+      - "${AIRFLOW_HOST_PORT}:8080"
     environment:
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
-      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER:-wiki}:${POSTGRES_PASSWORD:-wiki}@postgres:5432/airflow
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${AIRFLOW_DB}
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
       AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
-      _AIRFLOW_WWW_USER_USERNAME: ${AIRFLOW_USER:-admin}
-      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_PASSWORD:-admin}
+      _AIRFLOW_WWW_USER_USERNAME: ${AIRFLOW_USER}
+      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_PASSWORD}
       # Dev convenience; move to a custom image once the dependency list settles
-      _PIP_ADDITIONAL_REQUIREMENTS: dbt-postgres==1.8.* pyarrow
+      _PIP_ADDITIONAL_REQUIREMENTS: dbt-postgres==${DBT_POSTGRES_VERSION} pyarrow
       # Used by dbt profiles.yml and the Parquet export task
-      WIKI_PULSE_DB_HOST: postgres
-      WIKI_PULSE_DB_USER: ${POSTGRES_USER:-wiki}
-      WIKI_PULSE_DB_PASSWORD: ${POSTGRES_PASSWORD:-wiki}
-      WIKI_PULSE_DB_NAME: wiki_pulse
+      WIKI_PULSE_DB_HOST: ${POSTGRES_HOST}
+      WIKI_PULSE_DB_PORT: ${POSTGRES_PORT}
+      WIKI_PULSE_DB_USER: ${POSTGRES_USER}
+      WIKI_PULSE_DB_PASSWORD: ${POSTGRES_PASSWORD}
+      WIKI_PULSE_DB_NAME: ${POSTGRES_DB}
       DBT_PROJECT_DIR: /opt/dbt
       DBT_PROFILES_DIR: /opt/dbt
     volumes:
@@ -158,16 +176,16 @@ services:
 
   # ---------------------------------------------------------------- Metabase
   metabase:
-    image: metabase/metabase:latest
+    image: ${METABASE_IMAGE}
     ports:
-      - "3000:3000"
+      - "${METABASE_HOST_PORT}:3000"
     environment:
       MB_DB_TYPE: postgres
-      MB_DB_HOST: postgres
-      MB_DB_PORT: 5432
-      MB_DB_DBNAME: metabase
-      MB_DB_USER: ${POSTGRES_USER:-wiki}
-      MB_DB_PASS: ${POSTGRES_PASSWORD:-wiki}
+      MB_DB_HOST: ${POSTGRES_HOST}
+      MB_DB_PORT: ${POSTGRES_PORT}
+      MB_DB_DBNAME: ${METABASE_DB}
+      MB_DB_USER: ${POSTGRES_USER}
+      MB_DB_PASS: ${POSTGRES_PASSWORD}
     depends_on:
       postgres:
         condition: service_healthy
