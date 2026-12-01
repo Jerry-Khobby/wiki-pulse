@@ -1,11 +1,5 @@
--- Runs once, on the first start of an empty Postgres volume.
-
--- Separate metadata databases for Airflow and Metabase
-CREATE DATABASE airflow;
-CREATE DATABASE metabase;
-
--- Raw landing table in the main wiki_pulse database
-\connect wiki_pulse
+-- Runs once, on the first start of an empty Postgres volume,
+-- inside the main database named by POSTGRES_DB in .env.
 
 CREATE SCHEMA IF NOT EXISTS raw;
 
