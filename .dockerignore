@@ -1,0 +1,13 @@
+.git
+.github
+.vscode
+.idea
+docs
+**/*.md
+**/bin
+**/tmp
+dbt/target
+dbt/logs
+dbt/dbt_packages
+airflow/logs
+.env
