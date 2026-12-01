@@ -1,0 +1,6 @@
+.env
+.vscode/
+data/
+dbt/target/
+dbt/logs/
+dbt/dbt_packages/
