@@ -201,7 +201,26 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  # ---------------------------------------------------------------- Tests (only run on demand)
+  #   docker compose run --rm ingestor-test               all ingestor tests, verbose
+  #   docker compose run --rm ingestor-test -k missing    extra pytest args replace "-v"
+  ingestor-test:
+    image: ghcr.io/astral-sh/uv:${UV_VERSION}-python${PYTHON_VERSION}-bookworm-slim
+    profiles: ["test"]
+    working_dir: /app/ingestor
+    volumes:
+      - .:/app:ro                     # your code, read-only: always tests what is on disk
+      - uv-cache:/tmp/uv-cache        # keeps reruns fast
+    environment:
+      UV_PROJECT_ENVIRONMENT: /tmp/venv
+      UV_CACHE_DIR: /tmp/uv-cache
+      UV_LINK_MODE: copy
+      PYTHONDONTWRITEBYTECODE: "1"
+    entrypoint: ["uv", "run", "--locked", "--package", "wiki-pulse-ingestor", "pytest", "-p", "no:cacheprovider", "--color=yes"]
+    command: ["-v"]
+
 volumes:
   kafka-data:
   pg-data:
   airflow-logs:
+  uv-cache:
