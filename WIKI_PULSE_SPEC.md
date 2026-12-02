@@ -4,15 +4,19 @@
 
 ## 1. Summary
 
-Wiki Pulse is a real-time and batch data platform built on Wikimedia's public `recentchange` event stream. A Go service ingests every edit across all Wikimedia projects, publishes it to Kafka, and a consumer lands it in Postgres. dbt models the raw events into analytics marts, Airflow schedules the batch work, and the results are served through a Metabase dashboard and a Go REST API.
+Wiki Pulse is a real-time and batch data platform built on Wikimedia's public `recentchange` event stream. A Python service ingests every edit across all Wikimedia projects, publishes it to Kafka, and a consumer lands it in Postgres. dbt models the raw events into analytics marts, Airflow schedules the batch work, and the results are served through a Metabase dashboard and a Go REST API.
 
-It is deliberately both a **data engineering** and a **software engineering** project, so it exercises both halves of your CV.
+It is deliberately both a **data engineering** and a **software engineering** project, so it exercises both halves of your CV:
+
+- **Data engineering layer (Python):** the ingestor, the consumer, the Airflow DAGs and the dbt project. The Python services live in one uv workspace.
+- **Backend layer (Go):** the REST API that serves the dbt marts.
 
 ## 2. Goals
 
 - Ingest a real, live, high-volume event stream with no dummy data.
 - Show streaming (Kafka) and batch (dbt + Airflow) in one system.
-- Write production-style Go: graceful shutdown, retries, structured logs, tests.
+- Write production-style Python for the data layer (managed with uv): graceful shutdown, retries, structured logs, tests.
+- Write a production-style Go REST API: validation, consistent errors, graceful shutdown, handler tests.
 - Model data properly in dbt with tests and docs.
 - Ship something a recruiter can open: a live dashboard and an API.
 
@@ -30,9 +34,9 @@ It is deliberately both a **data engineering** and a **software engineering** pr
 ```
 Wikimedia SSE stream
         |
-Go ingestion service  --->  Kafka topic: wiki.recentchange
+Python ingestor       --->  Kafka topic: wiki.recentchange
                                    |
-                           Go consumer (batched inserts)
+                           Python consumer (batched inserts)
                                    |
                   +----------------+-----------------+
                   |                                  |
@@ -47,7 +51,7 @@ Go ingestion service  --->  Kafka topic: wiki.recentchange
 
 ## 5. Components
 
-### 5.1 Go ingestion service
+### 5.1 Python ingestion service
 - Connect to the SSE stream and parse each event into a typed struct.
 - Reconnect with exponential backoff, resuming from the last event id where possible.
 - Publish to Kafka keyed by `wiki` so one wiki's events stay ordered.
@@ -60,7 +64,7 @@ Go ingestion service  --->  Kafka topic: wiki.recentchange
 - Topic `wiki.recentchange.dlq` for bad messages.
 - Run in Docker Compose (single broker is fine).
 
-### 5.3 Go consumer
+### 5.3 Python consumer
 - Consume in a consumer group, batch inserts (for example 500 rows or 2 seconds).
 - Write to `raw.recentchange` with `ON CONFLICT (event_id) DO NOTHING` so replays are idempotent.
 - Commit offsets only after a successful insert.
@@ -95,6 +99,7 @@ Tests: `unique` and `not_null` on keys, `accepted_values` on `type`, `relationsh
 - `GET /v1/stats/bots?date=` bot share
 - Read from the marts only, never from raw.
 - Pagination, input validation, consistent JSON errors, OpenAPI spec, handler tests.
+- Standard library `net/http` routing, graceful shutdown on SIGINT/SIGTERM, its own `go.mod` and Dockerfile in `api/`.
 
 ### 5.8 Dashboard (Metabase)
 - Edits per minute (live-ish line chart).
@@ -108,11 +113,12 @@ Tests: `unique` and `not_null` on keys, `accepted_values` on `type`, `relationsh
 ```
 wiki-pulse/
   docker-compose.yml
-  ingestor/        Go SSE -> Kafka
-  consumer/        Go Kafka -> Postgres
-  api/             Go REST API
+  pyproject.toml   uv workspace root for the Python data services (uv.lock pins them)
+  ingestor/        Python SSE -> Kafka (uv workspace member)
+  consumer/        Python Kafka -> Postgres (uv workspace member)
+  api/             Go REST API (own go.mod and Dockerfile)
   dbt/             dbt project
-  airflow/dags/    DAG definitions
+  airflow/         Airflow image (dbt installed with uv) and dags/
   docs/            architecture diagram, runbook
   Makefile
   README.md
@@ -122,12 +128,12 @@ wiki-pulse/
 
 | Week | Focus | Done when |
 |---|---|---|
-| 1 | Go ingestor and Kafka | Live events are flowing into a Kafka topic, with reconnect and shutdown handled |
+| 1 | Python ingestor and Kafka | Live events are flowing into a Kafka topic, with reconnect and shutdown handled |
 | 2 | Consumer and Postgres raw | Events land idempotently in Postgres, with tests |
 | 3 | dbt and Airflow | Staging to marts built and tested, DAGs run on schedule |
-| 4 | API, dashboard, polish | API and dashboard working, README, diagram, and demo GIF done |
+| 4 | Go API, dashboard, polish | API and dashboard working, README, diagram, and demo GIF done |
 
-**Every day:** 30 minutes of fundamentals (SQL or Go), one commit, and one weekly post about what you learned.
+**Every day:** 30 minutes of fundamentals (SQL, Python or Go), one commit, and one weekly post about what you learned.
 
 ## 8. Acceptance criteria
 
@@ -153,4 +159,4 @@ wiki-pulse/
 
 ## 11. Suggested GitHub topics
 
-`data-engineering` `golang` `kafka` `dbt` `postgresql` `airflow` `event-streaming` `wikimedia` `docker-compose` `rest-api` `metabase` `real-time-analytics`
+`data-engineering` `python` `uv` `golang` `kafka` `dbt` `postgresql` `airflow` `event-streaming` `wikimedia` `docker-compose` `rest-api` `metabase` `real-time-analytics`
