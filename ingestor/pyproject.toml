@@ -10,6 +10,9 @@ dependencies = [
     "pydantic-settings>=2.3",
 ]
 
+[project.scripts]
+ingestor = "ingestor.main:main"   # the Docker image starts the container with this command
+
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.10"]
 
