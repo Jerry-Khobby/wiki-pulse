@@ -1,0 +1,24 @@
+[project]
+name = "wiki-pulse-ingestor"
+version = "0.1.0"
+description = "Wikimedia recentchange SSE stream -> Kafka"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.28",
+    "httpx-sse>=0.4",
+    "confluent-kafka>=2.6",
+    "pydantic>=2.10",
+    "pydantic-settings>=2.7",
+    "prometheus-client>=0.21",
+    "structlog>=24.4",
+]
+
+[project.scripts]
+ingestor = "ingestor.main:main"
+
+[build-system]
+requires = ["uv_build>=0.9,<0.10"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "ingestor"

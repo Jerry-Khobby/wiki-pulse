@@ -1,0 +1,23 @@
+[project]
+name = "wiki-pulse-consumer"
+version = "0.1.0"
+description = "Kafka -> Postgres raw.recentchange, batched and idempotent"
+requires-python = ">=3.12"
+dependencies = [
+    "confluent-kafka>=2.6",
+    "psycopg[binary]>=3.2",
+    "pydantic>=2.10",
+    "pydantic-settings>=2.7",
+    "prometheus-client>=0.21",
+    "structlog>=24.4",
+]
+
+[project.scripts]
+consumer = "consumer.main:main"
+
+[build-system]
+requires = ["uv_build>=0.9,<0.10"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "consumer"

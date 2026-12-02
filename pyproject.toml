@@ -1,0 +1,32 @@
+[project]
+name = "wiki-pulse"
+version = "0.1.0"
+description = "Live Wikipedia edits, streamed, modelled and served."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[tool.uv]
+package = false
+
+[tool.uv.workspace]
+members = ["ingestor", "consumer"]
+
+[tool.uv.sources]
+wiki-pulse-ingestor = { workspace = true }
+wiki-pulse-consumer = { workspace = true }
+
+[dependency-groups]
+dev = [
+    "wiki-pulse-ingestor",
+    "wiki-pulse-consumer",
+    "pytest>=8.3",
+    "ruff>=0.8",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
