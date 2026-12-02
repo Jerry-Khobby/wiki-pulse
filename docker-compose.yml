@@ -1,8 +1,8 @@
 # All values come from .env in this folder.
 
-x-go-service: &go-service
+x-app-service: &app-service
   restart: unless-stopped
-  environment: &go-env
+  environment: &app-env
     KAFKA_BROKERS: ${KAFKA_BROKERS}
     KAFKA_TOPIC: ${KAFKA_TOPIC}
     KAFKA_DLQ_TOPIC: ${KAFKA_DLQ_TOPIC}
@@ -78,21 +78,22 @@ services:
       timeout: 5s
       retries: 10
 
-  # ---------------------------------------------------------------- Go services
+  # ---------------------------------------------------------------- Python data services (uv workspace)
   ingestor:
-    <<: *go-service
+    <<: *app-service
     build:
       context: .
       args:
         SERVICE: ingestor
-        GO_VERSION: ${GO_VERSION}
+        PYTHON_VERSION: ${PYTHON_VERSION}
+        UV_VERSION: ${UV_VERSION}
         PORT: ${INGESTOR_PORT}
     image: wiki-pulse/ingestor
     ports:
       - "${INGESTOR_HOST_PORT}:${INGESTOR_PORT}"
     environment:
-      <<: *go-env
-      HTTP_ADDR: ":${INGESTOR_PORT}"
+      <<: *app-env
+      PORT: ${INGESTOR_PORT}
       STREAM_URL: ${STREAM_URL}
       USER_AGENT: ${USER_AGENT}
       WIKI_FILTER: ${WIKI_FILTER}
@@ -101,49 +102,56 @@ services:
         condition: service_completed_successfully
 
   consumer:
-    <<: *go-service
+    <<: *app-service
     build:
       context: .
       args:
         SERVICE: consumer
-        GO_VERSION: ${GO_VERSION}
+        PYTHON_VERSION: ${PYTHON_VERSION}
+        UV_VERSION: ${UV_VERSION}
         PORT: ${CONSUMER_PORT}
     image: wiki-pulse/consumer
     ports:
       - "${CONSUMER_HOST_PORT}:${CONSUMER_PORT}"
     environment:
-      <<: *go-env
-      HTTP_ADDR: ":${CONSUMER_PORT}"
+      <<: *app-env
+      PORT: ${CONSUMER_PORT}
       KAFKA_GROUP_ID: ${KAFKA_GROUP_ID}
       BATCH_SIZE: ${BATCH_SIZE}
-      BATCH_INTERVAL: ${BATCH_INTERVAL}
+      BATCH_INTERVAL_SECONDS: ${BATCH_INTERVAL_SECONDS}
     depends_on:
       kafka-init:
         condition: service_completed_successfully
       postgres:
         condition: service_healthy
 
+  # ---------------------------------------------------------------- Go REST API
   api:
-    <<: *go-service
+    <<: *app-service
     build:
-      context: .
+      context: ./api
       args:
-        SERVICE: api
         GO_VERSION: ${GO_VERSION}
         PORT: ${API_PORT}
     image: wiki-pulse/api
     ports:
       - "${API_HOST_PORT}:${API_PORT}"
     environment:
-      <<: *go-env
-      HTTP_ADDR: ":${API_PORT}"
+      <<: *app-env
+      PORT: ${API_PORT}
     depends_on:
       postgres:
         condition: service_healthy
 
-  # ---------------------------------------------------------------- Airflow (+ dbt)
+  # ---------------------------------------------------------------- Airflow (+ dbt, installed with uv)
   airflow:
-    image: ${AIRFLOW_IMAGE}
+    build:
+      context: ./airflow
+      args:
+        AIRFLOW_IMAGE: ${AIRFLOW_IMAGE}
+        UV_VERSION: ${UV_VERSION}
+        DBT_POSTGRES_VERSION: ${DBT_POSTGRES_VERSION}
+    image: wiki-pulse/airflow
     command: standalone
     ports:
       - "${AIRFLOW_HOST_PORT}:8080"
@@ -152,10 +160,12 @@ services:
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${AIRFLOW_DB}
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
       AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+      # The entrypoint migrates the DB and creates the admin user from .env
+      _AIRFLOW_DB_MIGRATE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
       _AIRFLOW_WWW_USER_USERNAME: ${AIRFLOW_USER}
       _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_PASSWORD}
-      # Dev convenience; move to a custom image once the dependency list settles
-      _PIP_ADDITIONAL_REQUIREMENTS: dbt-postgres==${DBT_POSTGRES_VERSION} pyarrow
+      PYTHONUNBUFFERED: "1"
       # Used by dbt profiles.yml and the Parquet export task
       WIKI_PULSE_DB_HOST: ${POSTGRES_HOST}
       WIKI_PULSE_DB_PORT: ${POSTGRES_PORT}
