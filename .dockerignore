@@ -11,3 +11,8 @@ dbt/logs
 dbt/dbt_packages
 airflow/logs
 .env
+.venv
+**/__pycache__
+**/*.pyc
+.ruff_cache
+.pytest_cache
