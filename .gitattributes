@@ -1,0 +1,8 @@
+# Keep LF line endings everywhere so scripts and configs work inside Linux containers
+* text=auto eol=lf
+
+# Binary files
+*.png binary
+*.jpg binary
+*.gif binary
+*.parquet binary
