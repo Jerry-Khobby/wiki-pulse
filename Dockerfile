@@ -1,31 +1,54 @@
 # syntax=docker/dockerfile:1.7
 #
-# Shared multi-stage build for the Go services (ingestor, consumer, api).
-# Build args come from .env through docker-compose.yml. Standalone:
-#   docker build --build-arg SERVICE=ingestor --build-arg GO_VERSION=1.23 --build-arg PORT=8081 .
-#
-# Works with either layout:
-#   - one go.mod at the repo root, with main packages in ./ingestor, ./consumer, ./api
-#   - a separate go.mod inside each service folder
+# Shared multi-stage build for the Python data services (ingestor, consumer),
+# installed from the uv workspace lock file. Build args come from .env through
+# docker-compose.yml. Standalone:
+#   docker build --build-arg SERVICE=ingestor --build-arg PORT=8081 \
+#     --build-arg PYTHON_VERSION=3.12 --build-arg UV_VERSION=0.9.22 .
 
-ARG GO_VERSION
+ARG PYTHON_VERSION
+ARG UV_VERSION
 
-FROM golang:${GO_VERSION}-alpine AS build
+FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
+
+# ---------------------------------------------------------------- build
+FROM python:${PYTHON_VERSION}-slim AS build
+COPY --from=uv /uv /uvx /bin/
+
 ARG SERVICE
-RUN test -n "$SERVICE" || (echo "SERVICE build arg is required (ingestor|consumer|api)" && false)
+RUN test -n "$SERVICE" || (echo "SERVICE build arg is required (ingestor|consumer)" && false)
 
-WORKDIR /src
-COPY . .
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=0
 
-WORKDIR /src/${SERVICE}
-RUN --mount=type=cache,target=/go/pkg/mod \
-    --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/app .
+WORKDIR /app
 
-FROM gcr.io/distroless/static-debian12:nonroot
+# Dependencies first, so they stay cached until the lock file changes
+COPY pyproject.toml uv.lock ./
+COPY ingestor/pyproject.toml ingestor/pyproject.toml
+COPY consumer/pyproject.toml consumer/pyproject.toml
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --locked --no-dev --package "wiki-pulse-${SERVICE}" --no-install-workspace
+
+# Then the service itself, installed non-editable into the venv
+COPY ${SERVICE}/ ${SERVICE}/
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --locked --no-dev --package "wiki-pulse-${SERVICE}" --no-editable
+
+# ---------------------------------------------------------------- runtime
+FROM python:${PYTHON_VERSION}-slim
+ARG SERVICE
 ARG PORT
-ENV HTTP_ADDR=:${PORT}
+
+RUN useradd --system --uid 10001 --no-create-home app
+COPY --from=build --chown=app:app /app/.venv /app/.venv
+
+ENV PATH="/app/.venv/bin:$PATH" \
+    PYTHONUNBUFFERED=1 \
+    SERVICE=${SERVICE} \
+    PORT=${PORT}
+
+USER app
 EXPOSE ${PORT}
-COPY --from=build /out/app /app
-USER nonroot:nonroot
-ENTRYPOINT ["/app"]
+CMD ["sh", "-c", "exec \"$SERVICE\""]
