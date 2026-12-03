@@ -1,3 +1,4 @@
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -112,17 +113,24 @@ def test_fatal_error_stops_publishing(pub):
         p.publish(Message(value=b"{}"))
 
 
-def test_wait_ready_fails_clearly_when_topic_missing(pub, monkeypatch):
+def test_wait_ready_fails_clearly_when_topic_missing(pub):
     p, fake = pub
     fake.existing_topics = {"main"}
-    monkeypatch.setattr("ingestor.producer.time.sleep", lambda s: None)
     with pytest.raises(PublisherError, match="dlq"):
         p.wait_ready(timeout_s=0.05)
 
 
 def test_wait_ready_ok(pub):
     p, _ = pub
-    p.wait_ready(timeout_s=1)
+    assert p.wait_ready(timeout_s=1) is True
+
+
+def test_wait_ready_returns_false_on_shutdown(pub):
+    p, fake = pub
+    fake.existing_topics = set()
+    stop = threading.Event()
+    stop.set()
+    assert p.wait_ready(timeout_s=60, stop=stop) is False
 
 
 def test_real_librdkafka_accepts_config():

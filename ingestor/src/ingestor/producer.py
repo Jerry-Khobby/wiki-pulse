@@ -7,6 +7,7 @@ whenever we call `poll` or `flush`.
 """
 
 import logging
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -73,12 +74,14 @@ class KafkaPublisher:
 
     # ------------------------------------------------------------------ startup
 
-    def wait_ready(self, timeout_s: float = 60.0) -> None:
+    def wait_ready(self, timeout_s: float = 60.0, stop: threading.Event | None = None) -> bool:
         """Block until the broker answers and both topics exist.
 
         Topic auto-creation is off, so a missing topic is a deployment error:
         fail at startup with a clear message instead of failing every send.
+        Returns False if `stop` is set while waiting (shutdown requested).
         """
+        stop = stop or threading.Event()
         deadline = time.monotonic() + timeout_s
         last_error = "no response"
         while time.monotonic() < deadline:
@@ -86,12 +89,13 @@ class KafkaPublisher:
                 missing = [t for t in (self._topic, self._dlq_topic) if not self._topic_exists(t)]
                 if not missing:
                     log.info("kafka ready", extra={"topics": [self._topic, self._dlq_topic]})
-                    return
+                    return True
                 last_error = f"topics missing: {missing} (did kafka-init run?)"
             except KafkaException as e:
                 last_error = str(e)
             log.warning("kafka not ready, retrying", extra={"reason": last_error})
-            time.sleep(2)
+            if stop.wait(min(2.0, max(0.0, deadline - time.monotonic()))):
+                return False  # woken by shutdown, not by the timer
         raise PublisherError(f"kafka not ready after {timeout_s:.0f}s: {last_error}")
 
     def _topic_exists(self, topic: str) -> bool:
