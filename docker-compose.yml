@@ -219,6 +219,32 @@ services:
     entrypoint: ["uv", "run", "--locked", "--package", "wiki-pulse-ingestor", "pytest", "-p", "no:cacheprovider", "--color=yes"]
     command: ["-v"]
 
+  # Watch the real Wikimedia stream through the ingestor's client (prints, no Kafka)
+  #   docker compose run --rm ingestor-watch        until Ctrl+C
+  #   docker compose run --rm ingestor-watch 20     stop after 20 events
+  ingestor-watch:
+    image: ghcr.io/astral-sh/uv:${UV_VERSION}-python${PYTHON_VERSION}-bookworm-slim
+    profiles: ["tools"]
+    working_dir: /app/ingestor
+    volumes:
+      - .:/app:ro
+      - uv-cache:/tmp/uv-cache
+    environment:
+      UV_PROJECT_ENVIRONMENT: /tmp/venv
+      UV_CACHE_DIR: /tmp/uv-cache
+      UV_LINK_MODE: copy
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+      STREAM_URL: ${STREAM_URL}
+      USER_AGENT: ${USER_AGENT}
+      WIKI_FILTER: ${WIKI_FILTER}
+      LOG_LEVEL: ${LOG_LEVEL}
+      KAFKA_BROKERS: ${KAFKA_BROKERS}
+      KAFKA_TOPIC: ${KAFKA_TOPIC}
+      KAFKA_DLQ_TOPIC: ${KAFKA_DLQ_TOPIC}
+    entrypoint: ["uv", "run", "--locked", "--quiet", "--package", "wiki-pulse-ingestor", "python", "scripts/watch_stream.py"]
+    command: []
+
 volumes:
   kafka-data:
   pg-data:
