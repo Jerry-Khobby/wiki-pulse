@@ -1,11 +1,12 @@
 import json
 from datetime import UTC, datetime
+from typing import Any
 
 import pytest
 
 from ingestor.models import ChangeType, InvalidEvent, parse
 
-EDIT = {
+EDIT: dict[str, Any] = {
     "$schema": "/mediawiki/recentchange/1.0.0",
     "meta": {
         "id": "2c8e7a52-1111-4b3e-9a8a-000000000001",
@@ -50,6 +51,15 @@ def test_log_event_without_edit_fields():
     log = {k: v for k, v in EDIT.items() if k not in {"id", "minor", "length", "revision"}}
     rc = parse(json.dumps({**log, "type": "log", "log_type": "block", "log_action": "block"}))
     assert rc is not None and rc.length is None and rc.log_type == "block"
+
+
+def test_log_event_with_hidden_user():
+    """Revision-deletion log events omit `user` when the performer is suppressed
+    (seen live on ruwiki log/delete/revision); they must not be dead-lettered."""
+    log = {k: v for k, v in EDIT.items() if k not in {"user", "minor", "length", "revision"}}
+    raw = json.dumps({**log, "type": "log", "log_type": "delete", "log_action": "revision"})
+    rc = parse(raw)
+    assert rc is not None and rc.user is None and rc.log_action == "revision"
 
 
 def test_canary_returns_none_even_if_incomplete():

@@ -58,7 +58,7 @@ class RecentChange(_Model):
     type: ChangeType
     namespace: int
     title: str
-    user: str
+    user: str | None = None  # absent when the performer is hidden (revision deletion)
     bot: bool
     timestamp: int = Field(gt=0)  # unix seconds
     wiki: str = Field(min_length=1)  # e.g. "enwiki"; our Kafka key
