@@ -11,7 +11,7 @@ dependencies = [
 ]
 
 [project.scripts]
-ingestor = "ingestor.main:main"   # the Docker image starts the container with this command
+ingestor = "ingestor.__main__:main"   # the Docker image starts the container with this command
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.10"]
@@ -31,3 +31,7 @@ select = ["E", "F", "I", "B", "UP"]
 
 [tool.pytest.ini_options]
 testpaths = ["src/tests"]
+
+[tool.mypy]
+plugins = ["pydantic.mypy"]
+ignore_missing_imports = true
