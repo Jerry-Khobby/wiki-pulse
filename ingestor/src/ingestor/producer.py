@@ -69,6 +69,9 @@ class KafkaPublisher:
                 # Give up on a message after 2 min of retries -> delivery callback error.
                 "delivery.timeout.ms": 120_000,
                 "error_cb": self._on_error,
+                # librdkafka's own log lines go through Python logging (and so
+                # come out as JSON) instead of raw "%4|..." lines on stderr.
+                "logger": log,
             }
         )
 
@@ -99,7 +102,9 @@ class KafkaPublisher:
         raise PublisherError(f"kafka not ready after {timeout_s:.0f}s: {last_error}")
 
     def _topic_exists(self, topic: str) -> bool:
-        md = self._producer.list_topics(topic=topic, timeout=5)
+        # Short timeout: this call blocks in C, so signals (Ctrl-C, docker stop)
+        # are only handled once it returns. A healthy broker answers in ms.
+        md = self._producer.list_topics(topic=topic, timeout=2)
         t = md.topics.get(topic)
         return t is not None and t.error is None
 
