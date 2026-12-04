@@ -29,6 +29,12 @@ class Settings(BaseSettings):
     wiki_filter: str = ""  # "enwiki,dewiki"; empty means all wikis
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     shutdown_timeout: float = Field(default=15.0, gt=0)
+    port: int = Field(default=8081, ge=0, le=65535)  # PORT: /healthz, /metrics (0 = any free)
+
+    @property
+    def health_stale_after(self) -> float:
+        """Silence longer than one idle timeout plus a full backoff means stuck."""
+        return self.stream_idle_timeout + self.backoff_max + 30.0
 
     @field_validator("log_level", mode="before")
     @classmethod

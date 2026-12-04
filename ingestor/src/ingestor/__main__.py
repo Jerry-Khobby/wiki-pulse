@@ -5,11 +5,13 @@ import signal
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from types import FrameType
 
 from pydantic import ValidationError
 
 from ingestor.config import Settings
+from ingestor.health import HealthServer, Liveness, Sample
 from ingestor.logging_setup import configure_logging
 from ingestor.pipeline import Pipeline
 from ingestor.producer import KafkaPublisher, PublisherError
@@ -25,16 +27,24 @@ def run(
     stream: StreamClient,
     publisher: KafkaPublisher,
     stop: threading.Event,
+    pipeline: Pipeline | None = None,
+    liveness: Liveness | None = None,
 ) -> int:
     """Stream until stopped or a fatal error. Returns the process exit code."""
-    pipeline = Pipeline(publisher, settings.wikis)
+    pipeline = pipeline or Pipeline(publisher, settings.wikis)
     exit_code = 0
     next_report = time.monotonic() + PROGRESS_EVERY_S
     try:
         if not publisher.wait_ready(stop=stop):
             return exit_code  # shutdown requested before Kafka was ready
         for sse in stream.events():
+            if liveness:
+                liveness.mark_event()
             pipeline.handle(sse)
+            if publisher.stats.failed:
+                # librdkafka already retried for delivery.timeout.ms; these events
+                # are gone. Stop loudly so Docker restarts us and the gap is visible.
+                raise PublisherError(f"{publisher.stats.failed} message(s) failed delivery")
             if time.monotonic() >= next_report:
                 _report("progress", pipeline, publisher)
                 next_report = time.monotonic() + PROGRESS_EVERY_S
@@ -68,6 +78,29 @@ def _report(msg: str, pipeline: Pipeline, publisher: KafkaPublisher, **extra: ob
     )
 
 
+def metrics(
+    pipeline: Pipeline, publisher: KafkaPublisher, stream: StreamClient, liveness: Liveness
+) -> Iterator[Sample]:
+    p, k = pipeline.stats, publisher.stats
+    c, g = "counter", "gauge"
+    prefix = "wikipulse_ingestor_"
+    yield prefix + "events_received_total", c, "SSE events with data received.", (), p.received
+    yield prefix + "events_published_total", c, "Events handed to Kafka.", (), p.published
+    yield prefix + "events_dead_lettered_total", c, "Invalid events sent to the DLQ.", (), (
+        p.dead_lettered
+    )
+    for reason, n in sorted(p.skipped.items()):
+        yield prefix + "events_skipped_total", c, "Events skipped.", (("reason", reason),), n
+    yield prefix + "kafka_delivered_total", c, "Messages confirmed by Kafka.", (), k.delivered
+    yield prefix + "kafka_failed_total", c, "Messages Kafka could not deliver.", (), k.failed
+    yield prefix + "stream_reconnects_total", c, "Stream reconnect attempts.", (), (
+        stream.reconnects
+    )
+    yield prefix + "seconds_since_last_event", g, "Seconds since the last SSE event.", (), (
+        liveness.seconds_since_event()
+    )
+
+
 def main() -> int:
     try:
         settings = Settings()
@@ -94,6 +127,8 @@ def main() -> int:
         dlq_topic=settings.kafka_dlq_topic,
         client_id=settings.kafka_client_id,
     )
+    pipeline = Pipeline(publisher, settings.wikis)
+    liveness = Liveness(stale_after_s=settings.health_stale_after)
     with StreamClient(
         url=str(settings.stream_url),
         user_agent=settings.user_agent,
@@ -101,8 +136,15 @@ def main() -> int:
         backoff=Backoff(settings.backoff_initial, settings.backoff_max),
         stop=stop,
     ) as stream:
+        health = HealthServer(
+            settings.port, liveness, lambda: metrics(pipeline, publisher, stream, liveness)
+        )
+        health.start()
         log.info("ingestor starting", extra={"wikis": sorted(settings.wikis) or "all"})
-        return run(settings, stream, publisher, stop)
+        try:
+            return run(settings, stream, publisher, stop, pipeline, liveness)
+        finally:
+            health.stop()
 
 
 if __name__ == "__main__":

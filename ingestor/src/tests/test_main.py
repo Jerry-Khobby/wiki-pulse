@@ -13,9 +13,11 @@ from pathlib import Path
 import pytest
 from httpx_sse import ServerSentEvent
 
-from ingestor.__main__ import run
+from ingestor.__main__ import metrics, run
 from ingestor.config import Settings
+from ingestor.health import Liveness, render_metrics
 from ingestor.logging_setup import JsonFormatter
+from ingestor.pipeline import Pipeline
 from ingestor.producer import PublisherError, Stats
 from ingestor.stream import PermanentStreamError
 
@@ -27,6 +29,7 @@ REQUIRED_ENV = {
     "KAFKA_BROKERS": "k:9092",
     "KAFKA_TOPIC": "main",
     "KAFKA_DLQ_TOPIC": "dlq",
+    "PORT": "0",  # health server on any free port: never clashes with a running ingestor
 }
 
 GOOD = json.dumps(
@@ -65,10 +68,11 @@ class FakeStream:
 
 
 class FakePublisher:
-    def __init__(self, undelivered=0, ready_error=None):
+    def __init__(self, undelivered=0, ready_error=None, fail_deliveries=False):
         self.stats = Stats()
         self.sent, self.flushed = [], False
         self._undelivered, self._ready_error = undelivered, ready_error
+        self._fail = fail_deliveries
 
     def wait_ready(self, stop=None):
         if self._ready_error:
@@ -77,6 +81,10 @@ class FakePublisher:
 
     def publish(self, msg):
         self.sent.append(msg)
+        if self._fail:
+            self.stats.failed += 1
+        else:
+            self.stats.delivered += 1
 
     def publish_dlq(self, msg):
         self.sent.append(msg)
@@ -112,6 +120,30 @@ def test_kafka_not_ready_exits_1(settings):
 def test_undelivered_messages_on_shutdown_exit_1(settings):
     pub = FakePublisher(undelivered=3)
     assert run(settings, FakeStream([ev(GOOD)]), pub, threading.Event()) == 1
+
+
+def test_delivery_failure_stops_the_loop_with_exit_1(settings):
+    pub = FakePublisher(fail_deliveries=True)
+    code = run(settings, FakeStream([ev(GOOD), ev(GOOD), ev(GOOD)]), pub, threading.Event())
+    assert code == 1 and len(pub.sent) == 1 and pub.flushed  # stopped at the first failure
+
+
+def test_run_marks_liveness_and_metrics_reflect_counts(settings):
+    pub = FakePublisher()
+    stream = FakeStream([ev(GOOD), ev("{bad"), ServerSentEvent(event="message", data="")])
+    stream.reconnects = 2
+    pipeline = Pipeline(pub, settings.wikis)
+    clock = [100.0]
+    live = Liveness(60, clock=lambda: clock[0])
+    clock[0] = 130.0
+    assert run(settings, stream, pub, threading.Event(), pipeline, live) == 0
+    assert live.seconds_since_event() == 0  # marked by the last event
+
+    text = render_metrics(metrics(pipeline, pub, stream, live))
+    assert "wikipulse_ingestor_events_published_total 1" in text
+    assert "wikipulse_ingestor_events_dead_lettered_total 1" in text
+    assert 'wikipulse_ingestor_events_skipped_total{reason="empty"} 1' in text
+    assert "wikipulse_ingestor_stream_reconnects_total 2" in text
 
 
 def test_json_log_includes_extra_fields():
