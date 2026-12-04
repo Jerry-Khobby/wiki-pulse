@@ -3,6 +3,7 @@
 Knows nothing about HTTP or Kafka clients, which keeps it trivial to test.
 """
 
+import json
 import logging
 from collections import Counter
 from collections.abc import Callable
@@ -57,6 +58,12 @@ class Pipeline:
         try:
             rc = parse(raw)
         except InvalidEvent as e:
+            # Don't dead-letter events we would have filtered out anyway. If the
+            # wiki can't be read at all, keep it: that is what the DLQ is for.
+            wiki = _raw_wiki(raw)
+            if self._wikis and wiki is not None and wiki not in self._wikis:
+                self.stats.skipped["wiki_filtered"] += 1
+                return
             self._dead_letter(raw, sse.id, e)
             return
 
@@ -98,3 +105,13 @@ class Pipeline:
                 },
             )
         )
+
+
+def _raw_wiki(raw: bytes) -> str | None:
+    """Best-effort `wiki` field from a payload that failed validation."""
+    try:
+        data = json.loads(raw)
+    except ValueError:  # includes JSONDecodeError and UnicodeDecodeError
+        return None
+    wiki = data.get("wiki") if isinstance(data, dict) else None
+    return wiki if isinstance(wiki, str) else None

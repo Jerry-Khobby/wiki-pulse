@@ -84,3 +84,13 @@ def test_invalid_event_goes_to_dlq_untouched():
     assert first.headers["error_class"] == "InvalidEvent"
     assert first.headers["received_at"] == "2026-12-03T00:00:00+00:00"
     assert p.stats.dead_lettered == 2 and p.stats.received == 2
+
+
+def test_invalid_event_from_filtered_wiki_is_skipped_not_dead_lettered():
+    p, pub = make(wikis=frozenset({"enwiki"}))
+    p.handle(sse(edit("ruwiki", type="bogus")))  # invalid, but not a wiki we keep
+    p.handle(sse(edit("enwiki", type="bogus")))  # invalid and wanted -> DLQ
+    p.handle(sse("{not json"))  # wiki unknowable -> DLQ
+
+    assert len(pub.dlq) == 2 and pub.main == []
+    assert p.stats.skipped == {"wiki_filtered": 1}
