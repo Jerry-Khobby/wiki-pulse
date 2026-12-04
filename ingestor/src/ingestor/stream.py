@@ -21,6 +21,7 @@ from httpx_sse import ServerSentEvent, SSEError, connect_sse
 log = logging.getLogger(__name__)
 
 _RETRYABLE_STATUS = {408, 429}  # plus every 5xx
+_MAX_RETRY_AFTER_S = 300.0  # honour Retry-After, but never park the stream for hours
 
 
 @dataclass(frozen=True)
@@ -74,6 +75,7 @@ class StreamClient:
             transport=transport,
         )
         self.last_event_id: str | None = None
+        self.reconnects = 0  # exported as a metric
 
     def close(self) -> None:
         self._client.close()
@@ -112,8 +114,9 @@ class StreamClient:
             # streams periodically), so start the backoff sequence over.
             if received:
                 attempt = 0
-            delay = max(self._backoff.delay(attempt), retry_after)
+            delay = max(self._backoff.delay(attempt), min(retry_after, _MAX_RETRY_AFTER_S))
             attempt += 1
+            self.reconnects += 1
             log.warning(
                 "stream disconnected, reconnecting",
                 extra={

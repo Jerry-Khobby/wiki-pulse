@@ -64,8 +64,26 @@ def test_retries_server_errors_then_recovers():
         return httpx.Response(200, headers=SSE, content="data: ok\n\n")
 
     stop = threading.Event()
-    events = take(client(httpx.MockTransport(handler), stop=stop), 1, stop)
+    c = client(httpx.MockTransport(handler), stop=stop)
+    events = take(c, 1, stop)
     assert events[0].data == "ok" and len(calls) == 3
+    assert c.reconnects == 2
+
+
+def test_huge_retry_after_is_capped(monkeypatch):
+    """A server asking us to wait a day must not park the stream for a day."""
+    waits = []
+    stop = threading.Event()
+
+    def fake_wait(timeout):
+        waits.append(timeout)
+        stop.set()  # one wait is enough to see the delay
+        return True
+
+    monkeypatch.setattr(stop, "wait", fake_wait)
+    transport = httpx.MockTransport(lambda r: httpx.Response(503, headers={"Retry-After": "86400"}))
+    assert list(client(transport, stop=stop).events()) == []
+    assert waits == [300.0]
 
 
 def test_connection_error_is_retried():
