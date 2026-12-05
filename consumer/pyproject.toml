@@ -1,23 +1,33 @@
 [project]
 name = "wiki-pulse-consumer"
 version = "0.1.0"
-description = "Kafka -> Postgres raw.recentchange, batched and idempotent"
 requires-python = ">=3.12"
 dependencies = [
-    "confluent-kafka>=2.6",
-    "psycopg[binary]>=3.2",
-    "pydantic>=2.10",
-    "pydantic-settings>=2.7",
-    "prometheus-client>=0.21",
-    "structlog>=24.4",
+    "confluent-kafka>=2.5",
+    "psycopg[binary]>=3.2",    # psycopg 3: modern Postgres driver, fast batch inserts
+    "pydantic>=2.7",
+    "pydantic-settings>=2.3",
 ]
 
-[project.scripts]
-consumer = "consumer.main:main"
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.10"]
 
 [build-system]
-requires = ["uv_build>=0.9,<0.10"]
-build-backend = "uv_build"
+requires = ["hatchling"]
+build-backend = "hatchling.build"
 
-[tool.uv.build-backend]
-module-name = "consumer"
+[tool.hatch.build.targets.wheel]
+packages = ["src/consumer"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.mypy]
+plugins = ["pydantic.mypy"]
+ignore_missing_imports = true
