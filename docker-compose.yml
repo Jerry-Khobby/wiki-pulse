@@ -129,6 +129,15 @@ services:
       KAFKA_GROUP_ID: ${KAFKA_GROUP_ID}
       BATCH_SIZE: ${BATCH_SIZE}
       BATCH_INTERVAL_SECONDS: ${BATCH_INTERVAL_SECONDS}
+    # /healthz turns 503 if the poll loop stalls or Postgres writes fail for 60s+
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ['PORT'] + '/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    # SIGTERM -> insert the open batch -> commit offsets (up to SHUTDOWN_TIMEOUT=15s)
+    stop_grace_period: 30s
     depends_on:
       kafka-init:
         condition: service_completed_successfully
@@ -229,6 +238,27 @@ services:
       PYTHONDONTWRITEBYTECODE: "1"
     entrypoint: ["uv", "run", "--locked", "--package", "wiki-pulse-ingestor", "pytest", "-p", "no:cacheprovider", "--color=yes"]
     command: ["-v"]
+
+  #   docker compose run --rm consumer-test               all consumer tests, verbose
+  #   Starts Postgres if needed; DB tests use a throwaway schema that is dropped afterwards.
+  consumer-test:
+    image: ghcr.io/astral-sh/uv:${UV_VERSION}-python${PYTHON_VERSION}-bookworm-slim
+    profiles: ["test"]
+    working_dir: /app/consumer
+    volumes:
+      - .:/app:ro
+      - uv-cache:/tmp/uv-cache
+    environment:
+      UV_PROJECT_ENVIRONMENT: /tmp/venv
+      UV_CACHE_DIR: /tmp/uv-cache
+      UV_LINK_MODE: copy
+      PYTHONDONTWRITEBYTECODE: "1"
+      TEST_DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DB}?sslmode=disable
+    entrypoint: ["uv", "run", "--locked", "--package", "wiki-pulse-consumer", "pytest", "-p", "no:cacheprovider", "--color=yes"]
+    command: ["-v"]
+    depends_on:
+      postgres:
+        condition: service_healthy
 
   # Watch the real Wikimedia stream through the ingestor's client (prints, no Kafka)
   #   docker compose run --rm ingestor-watch        until Ctrl+C
