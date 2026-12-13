@@ -10,7 +10,10 @@ dependencies = [
 ]
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.10"]
+dev = ["pytest>=8", "pytest-timeout>=2.3", "ruff>=0.6", "mypy>=1.10"]
+
+[project.scripts]
+consumer = "consumer.__main__:main"  # the Docker image runs this command
 
 [build-system]
 requires = ["hatchling"]
@@ -26,7 +29,8 @@ line-length = 100
 select = ["E", "F", "I", "B", "UP"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["src/tests"]
+timeout = 60
 
 [tool.mypy]
 plugins = ["pydantic.mypy"]
