@@ -16,7 +16,7 @@ Wikimedia SSE ─► ingestor (Python) ─► Kafka ─► consumer (Python) ─
 | Layer | State |
 | --- | --- |
 | Ingestion: Wikimedia → Kafka | **Done**: tested, health checks, metrics. See [docs/ingestion.md](docs/ingestion.md) |
-| Consumer: Kafka → Postgres | Placeholder (week 2) |
+| Consumer: Kafka → Postgres | **Done**: tested, verified live, health checks, metrics. See [docs/consumer.md](docs/consumer.md) |
 | dbt models, Airflow DAGs | Not started (week 3) |
 | Go REST API, Metabase dashboard | API serves `/healthz` only (week 4) |
 
@@ -76,7 +76,7 @@ docker-compose.yml   the whole stack; values from .env
 Dockerfile           Python services, built from the uv lock file
 pyproject.toml       uv workspace root (uv.lock pins the Python services)
 ingestor/            Wikimedia SSE -> Kafka   (docs/ingestion.md)
-consumer/            Kafka -> Postgres        (placeholder)
+consumer/            Kafka -> Postgres        (docs/consumer.md)
 api/                 Go REST API
 airflow/             Airflow image (dbt installed with uv) and DAGs
 dbt/                 dbt project
