@@ -1,8 +1,16 @@
-"""Entry point: `python -m consumer`. Kafka -> Postgres raw.recentchange.
+"""Consumer: reads wiki.recentchange from Kafka and stores it in Postgres.
 
-The loop, in one sentence: poll a batch, insert it, and only then commit the
-Kafka offsets. Crashing anywhere in between means redelivery, and redelivery is
-harmless because inserts are idempotent (ON CONFLICT (event_id) DO NOTHING).
+How it works, top to bottom:
+  1. Wait until Kafka has the topic and Postgres has the table.
+  2. Loop: read messages into a batch. When the batch holds BATCH_SIZE messages
+     or is BATCH_INTERVAL_SECONDS old, insert it, THEN commit the Kafka offsets.
+  3. On Ctrl+C or `docker stop`: store the open batch, commit, exit.
+
+Why insert-then-commit: if the consumer crashes in between, Kafka hands the
+same messages out again. Inserts skip event_ids that are already stored, so
+reading a message twice is harmless, and nothing is ever lost.
+
+Exit codes: 0 clean stop, 1 can't continue (Docker restarts it), 2 bad config.
 """
 
 import logging
@@ -10,238 +18,219 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
-from dataclasses import dataclass
 from types import FrameType
-from typing import Protocol
+from typing import Any
 
 from pydantic import ValidationError
 
-from consumer.batch import Batch
+from consumer import db, kafka
 from consumer.config import Settings
-from consumer.db import DatabaseUnavailable, RawWriter, WriteResult
-from consumer.health import HealthServer, Liveness, Sample
+from consumer.health import new_health, start_health_server
 from consumer.logging_setup import configure_logging
-from consumer.rows import InvalidMessage, Row, to_row
-from consumer.source import KafkaSource, KafkaUnavailable, Record
+from consumer.rows import message_to_row
 
 log = logging.getLogger("consumer")
 
-PROGRESS_EVERY_S = 30.0
-POLL_MAX_S = 1.0  # longest single poll: bounds how long a shutdown signal waits
+PROGRESS_EVERY_S = 30.0  # how often to log the counters
+POLL_MAX_S = 1.0  # longest single wait for messages, so Ctrl+C is noticed quickly
 
 
-class Source(Protocol):
-    errors: int
-
-    def wait_ready(self, timeout_s: float, stop: threading.Event) -> bool: ...
-    def subscribe(self) -> None: ...
-    def poll(self, max_messages: int, timeout: float) -> list[Record]: ...
-    def commit(self) -> bool: ...
-    def close(self) -> None: ...
-
-
-class Writer(Protocol):
-    def check_ready(self) -> None: ...
-    def write(self, rows: list[Row]) -> WriteResult: ...
-    def close(self) -> None: ...
-
-
-@dataclass
-class Stats:
-    consumed: int = 0
-    inserted: int = 0
-    duplicates: int = 0
-    rejected_invalid: int = 0  # message could not become a row
-    rejected_db: int = 0  # Postgres refused the row's data
-    batches: int = 0
-    db_errors: int = 0
-    commit_failures: int = 0
+def new_stats() -> dict[str, int]:
+    return {
+        "consumed": 0,  # messages read from Kafka
+        "inserted": 0,  # new rows written
+        "duplicates": 0,  # rows already in the table (re-read messages)
+        "rejected_invalid": 0,  # messages that couldn't become a row
+        "rejected_db": 0,  # rows Postgres refused
+        "batches": 0,  # batches stored and committed
+        "db_errors": 0,  # failed write attempts (Postgres down)
+        "commit_failures": 0,  # failed Kafka offset commits
+        "kafka_errors": 0,  # non-fatal Kafka read errors
+        "batch_pending": 0,  # messages in the open batch right now
+    }
 
 
-class Consumer:
-    def __init__(
-        self,
-        settings: Settings,
-        source: Source,
-        writer: Writer,
-        stop: threading.Event,
-        liveness: Liveness | None = None,
-        clock: Callable[[], float] = time.monotonic,
-        sleep: Callable[[float], None] = time.sleep,
-    ) -> None:
-        self.settings = settings
-        self.source = source
-        self.writer = writer
-        self.stop = stop
-        self.liveness = liveness or Liveness(stale_after_s=60, clock=clock)
-        self.clock = clock
-        self.sleep = sleep
-        self.stats = Stats()
-        self.batch = Batch(settings.batch_size, settings.batch_interval_seconds, clock)
+def batch_is_ready(pending: int, started: float, now: float, settings: Settings) -> bool:
+    """Flush when the batch is full, or its first message is old enough."""
+    if pending == 0:
+        return False
+    full = pending >= settings.batch_size
+    old_enough = now - started >= settings.batch_interval_seconds
+    return full or old_enough
 
-    # ------------------------------------------------------------------ main loop
 
-    def run(self) -> int:
-        """Consume until stopped or a fatal error. Returns the process exit code."""
-        exit_code = 0
-        try:
-            if not self._wait_ready():
-                return 0  # shutdown requested during startup
-            self.source.subscribe()
-            next_report = self.clock() + PROGRESS_EVERY_S
-            while not self.stop.is_set():
-                timeout = min(POLL_MAX_S, self.batch.seconds_left())
-                records = self.source.poll(self.batch.room(), timeout)
-                self.liveness.beat()
-                for rec in records:
-                    self._add(rec)
-                if self.batch.ready() and not self._flush(deadline=None):
-                    break  # stop requested while Postgres was down
-                if self.clock() >= next_report:
-                    self._report("progress")
-                    next_report = self.clock() + PROGRESS_EVERY_S
-        except (KafkaUnavailable, DatabaseUnavailable) as e:
-            log.error("cannot continue; exiting", extra={"error": str(e)})
-            exit_code = 1
-        finally:
-            exit_code = max(exit_code, self._shutdown())
-        return exit_code
+def run(
+    settings: Settings,
+    consumer: Any,
+    stop: threading.Event,
+    stats: dict[str, int],
+    health: dict[str, Any],
+) -> int:
+    """Consume until stopped or a fatal error. Returns the exit code."""
+    conn = None  # Postgres connection
+    rows: list[dict[str, Any]] = []  # rows waiting to be inserted
+    pending = 0  # messages in this batch, including invalid ones
+    started = 0.0  # when the first message of this batch arrived
+    exit_code = 0
 
-    def _wait_ready(self) -> bool:
-        """Kafka topic and Postgres table must both exist before we consume."""
-        deadline = self.clock() + self.settings.startup_timeout
-        if not self.source.wait_ready(self.settings.startup_timeout, self.stop):
-            return False
-        while True:
-            try:
-                self.writer.check_ready()
-                log.info("postgres ready", extra={"table": self.settings.raw_table})
-                return True
-            except DatabaseUnavailable as e:
-                if self.clock() >= deadline:
-                    raise DatabaseUnavailable(f"postgres not ready: {e}") from e
-                log.warning("postgres not ready, retrying", extra={"reason": str(e)})
-                if self.stop.wait(2.0):
-                    return False
+    try:
+        # ---- 1. wait for Kafka and Postgres
+        if not kafka.wait_for_topic(consumer, settings.kafka_topic, settings.startup_timeout, stop):
+            return 0  # shutdown requested while waiting
+        conn = wait_for_table(settings, stop)
+        if conn is None:
+            return 0
+        kafka.subscribe(consumer, settings.kafka_topic)
+        next_report = time.monotonic() + PROGRESS_EVERY_S
 
-    def _add(self, rec: Record) -> None:
-        self.stats.consumed += 1
-        try:
-            row: Row | None = to_row(rec.value)
-        except InvalidMessage as e:
-            row = None
-            self.stats.rejected_invalid += 1
-            log.warning(
-                "skipping invalid message",
-                extra={"partition": rec.partition, "offset": rec.offset, "error": str(e)[:500]},
-            )
-        self.batch.add(row)  # rejected messages still count, so their offsets get committed
+        # ---- 2. main loop
+        while not stop.is_set():
+            # Read. Never more than the batch has room for, and never wait past
+            # the moment the open batch is due.
+            wait = POLL_MAX_S
+            if pending:
+                due_in = started + settings.batch_interval_seconds - time.monotonic()
+                wait = max(0.0, min(POLL_MAX_S, due_in))
+            messages, errors = kafka.poll_messages(consumer, settings.batch_size - pending, wait)
+            stats["kafka_errors"] += errors
+            health["last_loop"] = time.monotonic()
 
-    # ------------------------------------------------------------------ flushing
+            # Turn each message into a row. Invalid ones are skipped, but still
+            # counted in `pending` so their offsets get committed with the batch.
+            for msg in messages:
+                if pending == 0:
+                    started = time.monotonic()
+                pending += 1
+                stats["consumed"] += 1
+                try:
+                    rows.append(message_to_row(msg.value()))
+                except ValueError as e:
+                    stats["rejected_invalid"] += 1
+                    log.warning(
+                        "skipping invalid message",
+                        extra={
+                            "partition": msg.partition(),
+                            "offset": msg.offset(),
+                            "error": str(e)[:500],
+                        },
+                    )
+            stats["batch_pending"] = pending
 
-    def _flush(self, deadline: float | None) -> bool:
-        """Insert the batch, then commit offsets. Retries while Postgres is down.
+            # Store, then commit.
+            if batch_is_ready(pending, started, time.monotonic(), settings):
+                conn, stored = store_batch(settings, conn, rows, stats, health, stop=stop)
+                if not stored:
+                    break  # shutdown requested while Postgres was down
+                if not kafka.commit_offsets(consumer):
+                    stats["commit_failures"] += 1
+                rows, pending = [], 0
+                stats["batch_pending"] = 0
 
-        deadline=None: retry until it works or `stop` is set (normal running).
-        deadline=t:    retry until monotonic time t (final flush on shutdown).
-        Returns False if the batch could not be stored; offsets are then NOT
-        committed, so the messages will be read again.
-        """
-        delay = self.settings.db_retry_initial
-        while True:
-            try:
-                result = self.writer.write(self.batch.rows)
-                break
-            except DatabaseUnavailable as e:
-                self.stats.db_errors += 1
-                self.liveness.set_failing(True)
-                log.warning(
-                    "postgres write failed, retrying",
-                    extra={"error": str(e), "rows": len(self.batch.rows), "retry_in_s": delay},
-                )
-                if deadline is not None:
-                    if self.clock() + delay > deadline:
-                        return False
-                    self.sleep(delay)
-                elif self.stop.wait(delay):
-                    return False
-                delay = min(delay * 2, self.settings.db_retry_max)
+            if time.monotonic() >= next_report:
+                log.info("progress", extra=stats)
+                next_report = time.monotonic() + PROGRESS_EVERY_S
 
-        self.liveness.set_failing(False)
-        self.stats.inserted += result.inserted
-        self.stats.duplicates += result.duplicates
-        self.stats.rejected_db += len(result.rejected)
-        for event_id, error in result.rejected:
-            log.error("postgres rejected row", extra={"event_id": event_id, "error": error[:500]})
-        self.stats.batches += 1
-        if not self.source.commit():
-            self.stats.commit_failures += 1
-        self.batch.clear()
-        return True
+    except RuntimeError as e:  # Kafka or Postgres can't be used: give up, Docker restarts us
+        log.error("cannot continue; exiting", extra={"error": str(e)})
+        exit_code = 1
 
-    def _shutdown(self) -> int:
-        """Store whatever is buffered (bounded by SHUTDOWN_TIMEOUT), then leave the group."""
-        exit_code = 0
-        if self.batch.messages:
-            deadline = self.clock() + self.settings.shutdown_timeout
-            if not self._flush(deadline=deadline):
+    finally:
+        # ---- 3. shutdown: store what's buffered, within SHUTDOWN_TIMEOUT
+        if pending:
+            deadline = time.monotonic() + settings.shutdown_timeout
+            conn, stored = store_batch(settings, conn, rows, stats, health, deadline=deadline)
+            if stored:
+                if not kafka.commit_offsets(consumer):
+                    stats["commit_failures"] += 1
+            else:
                 log.error(
-                    "final batch not stored; it will be re-read on next start",
-                    extra={"messages": self.batch.messages},
+                    "final batch not stored; it will be read again on next start",
+                    extra={"messages": pending},
                 )
                 exit_code = 1
-        for close in (self.source.close, self.writer.close):
-            try:
-                close()
-            except Exception as e:  # noqa: BLE001 - shutting down anyway
-                log.warning("error while closing", extra={"error": str(e)})
-        self._report("stopped")
-        return exit_code
+        kafka.close(consumer)
+        db.close_quietly(conn)
+        log.info("stopped", extra=stats)
 
-    # ------------------------------------------------------------------ reporting
+    return exit_code
 
-    def _report(self, msg: str) -> None:
-        log.info(msg, extra=vars(self.stats) | {"kafka_errors": self.source.errors})
 
-    def metrics(self) -> Iterator[Sample]:
-        s, c, g = self.stats, "counter", "gauge"
-        p = "wikipulse_consumer_"
-        yield p + "messages_consumed_total", c, "Kafka messages consumed.", (), s.consumed
-        yield p + "rows_inserted_total", c, "New rows written to Postgres.", (), s.inserted
-        yield p + "rows_duplicate_total", c, "Rows skipped as already stored.", (), s.duplicates
-        yield (
-            p + "messages_rejected_total",
-            c,
-            "Messages not stored.",
-            (("reason", "invalid"),),
-            s.rejected_invalid,
-        )
-        yield (
-            p + "messages_rejected_total",
-            c,
-            "Messages not stored.",
-            (("reason", "postgres"),),
-            s.rejected_db,
-        )
-        yield p + "batches_total", c, "Batches stored and committed.", (), s.batches
-        yield p + "db_errors_total", c, "Failed Postgres write attempts.", (), s.db_errors
-        yield p + "commit_failures_total", c, "Failed Kafka offset commits.", (), s.commit_failures
-        yield p + "kafka_errors_total", c, "Non-fatal Kafka consume errors.", (), self.source.errors
-        yield (
-            p + "batch_messages",
-            g,
-            "Messages waiting in the current batch.",
-            (),
-            (self.batch.messages),
-        )
-        yield (
-            p + "seconds_since_loop",
-            g,
-            "Seconds since the poll loop last ran.",
-            (),
-            (self.liveness.seconds_since_beat()),
-        )
+def wait_for_table(settings: Settings, stop: threading.Event) -> Any:
+    """Connect to Postgres and check the table exists.
+
+    Returns the connection, or None if shutdown was requested.
+    Raises RuntimeError if it isn't ready within STARTUP_TIMEOUT.
+    """
+    deadline = time.monotonic() + settings.startup_timeout
+    while True:
+        conn = None
+        try:
+            conn = db.connect(settings.database_url)
+            if db.table_exists(conn, settings.raw_table):
+                log.info("postgres ready", extra={"table": settings.raw_table})
+                return conn
+            reason = f"table {settings.raw_table} does not exist (did Postgres init run?)"
+        except db.RETRYABLE_ERRORS as e:
+            reason = str(e).strip()
+        db.close_quietly(conn)
+
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"postgres not ready: {reason}")
+        log.warning("postgres not ready, retrying", extra={"reason": reason})
+        if stop.wait(2.0):
+            return None
+
+
+def store_batch(
+    settings: Settings,
+    conn: Any,
+    rows: list[dict[str, Any]],
+    stats: dict[str, int],
+    health: dict[str, Any],
+    stop: threading.Event | None = None,
+    deadline: float | None = None,
+) -> tuple[Any, bool]:
+    """Insert the batch, retrying while Postgres is unreachable.
+
+    While running (deadline=None): keep retrying until it works or stop is set.
+    At shutdown (deadline set):    keep retrying until the deadline.
+    The wait between tries doubles from DB_RETRY_INITIAL up to DB_RETRY_MAX.
+
+    Returns (connection, stored?). Offsets must only be committed if stored.
+    """
+    delay = settings.db_retry_initial
+    while True:
+        try:
+            if conn is None or conn.closed:
+                conn = db.connect(settings.database_url)
+            inserted, duplicates, rejected = db.insert_rows(conn, settings.raw_table, rows)
+            break
+        except db.RETRYABLE_ERRORS as e:
+            stats["db_errors"] += 1
+            if health["db_failing_since"] is None:
+                health["db_failing_since"] = time.monotonic()
+            log.warning(
+                "postgres write failed, retrying",
+                extra={"error": str(e).strip(), "rows": len(rows), "retry_in_s": delay},
+            )
+            db.close_quietly(conn)
+            conn = None
+            if deadline is not None:
+                if time.monotonic() + delay > deadline:
+                    return conn, False
+                time.sleep(delay)
+            elif stop is not None and stop.wait(delay):
+                return conn, False
+            delay = min(delay * 2, settings.db_retry_max)
+
+    health["db_failing_since"] = None
+    stats["inserted"] += inserted
+    stats["duplicates"] += duplicates
+    stats["rejected_db"] += len(rejected)
+    stats["batches"] += 1
+    for event_id, error in rejected:
+        log.error("postgres rejected row", extra={"event_id": event_id, "error": error[:500]})
+    return conn, True
 
 
 def main() -> int:
@@ -252,6 +241,8 @@ def main() -> int:
         return 2
     configure_logging(settings.log_level)
 
+    # SIGTERM = `docker stop`, SIGINT = Ctrl+C. Both only set a flag; the loop
+    # sees it, finishes cleanly and stores the open batch.
     stop = threading.Event()
 
     def request_stop(signum: int, _frame: FrameType | None) -> None:
@@ -262,18 +253,9 @@ def main() -> int:
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
 
-    source = KafkaSource(
-        brokers=settings.kafka_brokers,
-        topic=settings.kafka_topic,
-        group_id=settings.kafka_group_id,
-        client_id=settings.kafka_client_id,
-    )
-    writer = RawWriter(settings.database_url, settings.raw_table)
-    liveness = Liveness(stale_after_s=60.0)
-    consumer = Consumer(settings, source, writer, stop, liveness)
-
-    health = HealthServer(settings.port, liveness, consumer.metrics)
-    health.start()
+    stats = new_stats()
+    health = new_health()
+    server = start_health_server(settings.port, stats, health)
     log.info(
         "consumer starting",
         extra={
@@ -285,9 +267,10 @@ def main() -> int:
         },
     )
     try:
-        return consumer.run()
+        return run(settings, kafka.make_consumer(settings), stop, stats, health)
     finally:
-        health.stop()
+        server.shutdown()
+        server.server_close()
 
 
 if __name__ == "__main__":
