@@ -1,118 +1,104 @@
-"""Tiny HTTP endpoint for operators. Standard library only.
+"""Small HTTP endpoint for operators and Docker. Standard library only.
 
-GET /healthz  200 while the loop runs and Postgres accepts writes; 503 if the
-              loop is stuck or writes have failed for too long.
-GET /metrics  Prometheus text format, built fresh on every scrape.
+  GET /healthz  200 while the loop runs and Postgres accepts writes.
+                503 if the loop is stuck, or writes have failed for over a minute.
+  GET /metrics  Prometheus text format, built fresh on every request.
+
+Both read two plain dicts that the main loop keeps up to date:
+  stats   counters, e.g. {"inserted": 1234, ...}
+  health  {"last_loop": <time>, "db_failing_since": <time or None>}
 """
 
 import logging
 import threading
 import time
-from collections.abc import Callable, Iterable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
 
 log = logging.getLogger(__name__)
 
-# (name, type, help, labels, value); labels is () or (("reason", "canary"), ...)
-Sample = tuple[str, str, str, tuple[tuple[str, str], ...], float]
+STALE_AFTER_S = 60.0
+
+# (stats key, metric name, type, help text, labels)
+METRICS = [
+    ("consumed", "messages_consumed_total", "counter", "Kafka messages consumed.", ""),
+    ("inserted", "rows_inserted_total", "counter", "New rows written to Postgres.", ""),
+    ("duplicates", "rows_duplicate_total", "counter", "Rows skipped as already stored.", ""),
+    ("rejected_invalid", "messages_rejected_total", "counter", "Messages not stored.",
+     'reason="invalid"'),
+    ("rejected_db", "messages_rejected_total", "counter", "Messages not stored.",
+     'reason="postgres"'),
+    ("batches", "batches_total", "counter", "Batches stored and committed.", ""),
+    ("db_errors", "db_errors_total", "counter", "Failed Postgres write attempts.", ""),
+    ("commit_failures", "commit_failures_total", "counter", "Failed Kafka offset commits.", ""),
+    ("kafka_errors", "kafka_errors_total", "counter", "Non-fatal Kafka consume errors.", ""),
+    ("batch_pending", "batch_messages", "gauge", "Messages in the open batch.", ""),
+]  # fmt: skip
 
 
-class Liveness:
-    """Healthy while the poll loop keeps turning and Postgres writes succeed.
-
-    A quiet topic is not a problem (the ingestor may be stopped), so unlike the
-    ingestor this tracks loop iterations, not messages.
-    """
-
-    def __init__(self, stale_after_s: float, clock: Callable[[], float] = time.monotonic):
-        self._stale_after = stale_after_s
-        self._clock = clock
-        self._last_beat = clock()
-        self._failing_since: float | None = None
-
-    def beat(self) -> None:
-        self._last_beat = self._clock()
-
-    def set_failing(self, failing: bool) -> None:
-        if not failing:
-            self._failing_since = None
-        elif self._failing_since is None:
-            self._failing_since = self._clock()
-
-    def seconds_since_beat(self) -> float:
-        return self._clock() - self._last_beat
-
-    def seconds_failing(self) -> float:
-        return 0.0 if self._failing_since is None else self._clock() - self._failing_since
-
-    def healthy(self) -> bool:
-        return (
-            self.seconds_since_beat() <= self._stale_after
-            and self.seconds_failing() <= self._stale_after
-        )
-
-    def describe(self) -> str:
-        return (
-            f"loop beat {self.seconds_since_beat():.0f}s ago, "
-            f"db failing for {self.seconds_failing():.0f}s"
-        )
+def new_health() -> dict[str, Any]:
+    return {"last_loop": time.monotonic(), "db_failing_since": None}
 
 
-def render_metrics(samples: Iterable[Sample]) -> str:
-    lines: list[str] = []
-    described: set[str] = set()
-    for name, kind, help_text, labels, value in samples:
+def check_health(health: dict[str, Any], now: float | None = None) -> tuple[bool, str]:
+    """(healthy?, one-line description)."""
+    now = time.monotonic() if now is None else now
+    since_loop = now - health["last_loop"]
+    failing_since = health["db_failing_since"]
+    db_failing = 0.0 if failing_since is None else now - failing_since
+    ok = since_loop <= STALE_AFTER_S and db_failing <= STALE_AFTER_S
+    return ok, f"loop ran {since_loop:.0f}s ago, db failing for {db_failing:.0f}s"
+
+
+def render_metrics(stats: dict[str, int], health: dict[str, Any]) -> str:
+    lines = []
+    described = set()
+    for key, name, kind, help_text, labels in METRICS:
+        name = "wikipulse_consumer_" + name
         if name not in described:
             lines += [f"# HELP {name} {help_text}", f"# TYPE {name} {kind}"]
             described.add(name)
-        label_str = ",".join(f'{k}="{v}"' for k, v in labels)
-        lines.append(f"{name}{{{label_str}}} {value:g}" if labels else f"{name} {value:g}")
+        lines.append(f"{name}{{{labels}}} {stats[key]}" if labels else f"{name} {stats[key]}")
+
+    since_loop = time.monotonic() - health["last_loop"]
+    lines += [
+        "# HELP wikipulse_consumer_seconds_since_loop Seconds since the poll loop last ran.",
+        "# TYPE wikipulse_consumer_seconds_since_loop gauge",
+        f"wikipulse_consumer_seconds_since_loop {since_loop:.1f}",
+    ]
     return "\n".join(lines) + "\n"
 
 
-class HealthServer:
-    """Serves /healthz and /metrics from a daemon thread."""
+def start_health_server(
+    port: int, stats: dict[str, int], health: dict[str, Any], host: str = "0.0.0.0"
+) -> ThreadingHTTPServer:
+    """Serve /healthz and /metrics from a background thread. Port 0 = any free port."""
 
-    def __init__(
-        self,
-        port: int,
-        liveness: Liveness,
-        samples: Callable[[], Iterable[Sample]],
-        host: str = "0.0.0.0",
-    ) -> None:
-        live, collect = liveness, samples
+    # http.server requires a handler class; this one just routes two paths.
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/healthz":
+                ok, description = check_health(health)
+                body = f"{'ok' if ok else 'unhealthy'}: {description}\n"
+                self.reply(200 if ok else 503, body, "text/plain")
+            elif self.path == "/metrics":
+                self.reply(200, render_metrics(stats, health), "text/plain; version=0.0.4")
+            else:
+                self.reply(404, "not found\n", "text/plain")
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self) -> None:
-                if self.path == "/healthz":
-                    ok = live.healthy()
-                    body = f"{'ok' if ok else 'unhealthy'}: {live.describe()}\n"
-                    self._send(200 if ok else 503, body, "text/plain")
-                elif self.path == "/metrics":
-                    self._send(200, render_metrics(collect()), "text/plain; version=0.0.4")
-                else:
-                    self._send(404, "not found\n", "text/plain")
+        def reply(self, status: int, body: str, content_type: str) -> None:
+            data = body.encode()
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
 
-            def _send(self, status: int, body: str, ctype: str) -> None:
-                data = body.encode()
-                self.send_response(status)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+        def log_message(self, *args: object) -> None:  # no log line per request
+            pass
 
-            def log_message(self, *args: object) -> None:  # silence per-request lines
-                pass
-
-        self._server = ThreadingHTTPServer((host, port), Handler)
-        self._server.daemon_threads = True
-        self.port = self._server.server_address[1]
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-
-    def start(self) -> None:
-        self._thread.start()
-        log.info("health server listening", extra={"port": self.port})
-
-    def stop(self) -> None:
-        self._server.shutdown()
-        self._server.server_close()
+    server = ThreadingHTTPServer((host, port), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    log.info("health server listening", extra={"port": server.server_address[1]})
+    return server
