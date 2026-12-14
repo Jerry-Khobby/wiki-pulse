@@ -4,7 +4,7 @@
 
 ## 1. Summary
 
-Wiki Pulse is a real-time and batch data platform built on Wikimedia's public `recentchange` event stream. A Python service ingests every edit across all Wikimedia projects, publishes it to Kafka, and a consumer lands it in Postgres. dbt models the raw events into analytics marts, Airflow schedules the batch work, and the results are served through a Metabase dashboard and a Go REST API.
+Wiki Pulse is a real-time and batch data platform built on Wikimedia's public `recentchange` event stream. A Python service ingests every edit to English Wikipedia (`WIKI_FILTER=enwiki`; the stream itself covers all Wikimedia projects), publishes it to Kafka, and a consumer lands it in Postgres. dbt models the raw events into analytics marts, Airflow schedules the batch work, and the results are served through a Metabase dashboard and a Go REST API.
 
 It is deliberately both a **data engineering** and a **software engineering** project, so it exercises both halves of your CV:
 
@@ -103,7 +103,7 @@ Tests: `unique` and `not_null` on keys, `accepted_values` on `type`, `relationsh
 
 ### 5.8 Dashboard (Metabase)
 - Edits per minute (live-ish line chart).
-- Top 10 wikis by volume today.
+- Edits by namespace today (articles, talk pages, user pages and so on).
 - Bot versus human share.
 - Top edited pages today.
 - Edit-war candidates table.
